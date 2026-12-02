@@ -2,9 +2,11 @@
 
 import random
 import tempfile
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import lance
 import lance_ray as lr
@@ -15,6 +17,7 @@ import ray
 from lance_ray.search import _scanner_accepts_index_segments
 from packaging import version
 from ray.data import Dataset
+from ray.util.multiprocessing import Pool
 
 import pandas as pd
 
@@ -1578,6 +1581,141 @@ class TestDistributedScalarSegmentIndexes:
 
 class TestOptimizeIndices:
     """Test cases for optimize_indices (incremental index optimization)."""
+
+    @pytest.fixture
+    def incremental_rows(self) -> pa.Table:
+        vectors = np.random.default_rng(42).random((512, 8), dtype=np.float32)
+        return pa.table(
+            {
+                "id": range(512),
+                "category": pa.array(np.arange(512) % 4),
+                "vector": pa.FixedSizeListArray.from_arrays(
+                    pa.array(vectors.ravel()), 8
+                ),
+            }
+        )
+
+    def test_ray_updates_vector_and_scalar_indices_in_one_commit(
+        self,
+        tmp_path: Path,
+        incremental_rows: pa.Table,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        uri = str(tmp_path / "mixed.lance")
+        ds = lance.write_dataset(incremental_rows.slice(0, 256), uri)
+        ds.create_index("vector", "IVF_FLAT", num_partitions=2, name="vec_idx")
+        ds.create_scalar_index("id", "BTREE", name="id_idx")
+        ds.create_scalar_index("category", "BITMAP", name="category_idx")
+        ds = lance.write_dataset(
+            incremental_rows.slice(256), uri, mode="append", max_rows_per_file=64
+        )
+
+        monkeypatch.chdir(tmp_path)
+        # Observe the two submissions while letting the real Ray pool execute them.
+        with (
+            patch.object(Pool, "map", autospec=True, side_effect=Pool.map) as builds,
+            patch.object(
+                Pool, "starmap", autospec=True, side_effect=Pool.starmap
+            ) as merges,
+        ):
+            updated = lr.optimize_indices(
+                "mixed.lance",
+                indices=["vec_idx", "id_idx"],
+                num_workers=2,
+                ray_remote_args={"num_cpus": 1},
+                num_indices_to_merge=0,
+                max_rows_per_task=64,
+                max_rows_per_segment=128,
+            )
+        builds.assert_called_once()
+        merges.assert_called_once()
+        assert Counter(
+            task.index_name for task in builds.call_args_list[0].args[2]
+        ) == {
+            "vec_idx": 4,
+            "id_idx": 4,
+        }
+        assert len(merges.call_args_list[0].args[2]) == 4
+
+        reopened = lance.dataset(uri)
+        assert reopened.version == updated.version == ds.version + 1
+        indices = {index.name: index for index in reopened.describe_indices()}
+        for name in ("vec_idx", "id_idx"):
+            stats = reopened.stats.index_stats(name)
+            assert stats["num_indexed_rows"] == 512
+            assert stats["num_unindexed_rows"] == 0
+            assert {tuple(seg.fragment_ids) for seg in indices[name].segments} == {
+                (0,),
+                (1, 2),
+                (3, 4),
+            }
+        assert reopened.stats.index_stats("category_idx")["num_unindexed_rows"] == 256
+
+        target = 450
+        scalar = reopened.scanner(columns=["id"], filter=f"id = {target}")
+        assert "id_idx" in scalar.explain_plan()
+        assert scalar.to_table()["id"].to_pylist() == [target]
+        nearest = reopened.to_table(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": incremental_rows["vector"][target].as_py(),
+                "k": 1,
+            },
+            fast_search=True,
+        )
+        assert nearest["id"].to_pylist() == [target]
+
+    def test_ray_consolidates_existing_segments_without_build_tasks(
+        self, tmp_path: Path, incremental_rows: pa.Table
+    ) -> None:
+        uri = str(tmp_path / "consolidate.lance")
+        ds = lance.write_dataset(incremental_rows.slice(0, 256), uri)
+        ds.create_index("vector", "IVF_FLAT", num_partitions=2, name="vec_idx")
+        for start in (256, 320):
+            ds = lance.write_dataset(
+                incremental_rows.slice(start, 64), uri, mode="append"
+            )
+            ds.optimize.optimize_indices(num_indices_to_merge=0)
+        ds = lance.write_dataset(incremental_rows.slice(384), uri, mode="append")
+
+        with pytest.raises(ValueError, match="num_indices_to_merge"):
+            lr.optimize_indices(
+                uri,
+                indices=["vec_idx"],
+                num_workers=2,
+                max_rows_to_consolidate=128,
+                num_indices_to_merge=1,
+            )
+        updated = lr.optimize_indices(
+            uri, indices=["vec_idx"], num_workers=2, max_rows_to_consolidate=128
+        )
+
+        assert updated.version == ds.version + 1
+        (index,) = updated.describe_indices()
+        assert {tuple(seg.fragment_ids) for seg in index.segments} == {(0,), (1, 2)}
+        assert updated.stats.index_stats("vec_idx")["num_unindexed_rows"] == 128
+
+    def test_ray_merge_failure_leaves_both_indices_unpublished(
+        self, tmp_path: Path, incremental_rows: pa.Table
+    ) -> None:
+        uri = str(tmp_path / "failed_merge.lance")
+        ds = lance.write_dataset(incremental_rows.slice(0, 16), uri)
+        ds.create_scalar_index("id", "BTREE", name="id_idx")
+        ds.create_scalar_index("category", "BITMAP", name="category_idx")
+        ds = lance.write_dataset(incremental_rows.slice(16, 8), uri, mode="append")
+
+        # Both indices finish their real Ray builds before the merge stage fails.
+        with (
+            patch.object(Pool, "starmap", side_effect=RuntimeError("merge failed")),
+            pytest.raises(RuntimeError, match="merge failed"),
+        ):
+            lr.optimize_indices(uri, indices=["id_idx", "category_idx"], num_workers=2)
+
+        reopened = lance.dataset(uri)
+        assert reopened.version == ds.version
+        for name in ("id_idx", "category_idx"):
+            assert reopened.stats.index_stats(name)["num_unindexed_rows"] == 8
 
     def test_optimize_indices_uri_required(self) -> None:
         """optimize_indices raises ValueError when neither uri nor namespace provided."""
